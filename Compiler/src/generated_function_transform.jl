@@ -355,9 +355,20 @@ arguments, adds a method for its own type.
 as `method` receives them, the function first and trailing varargs packed in a tuple, and
 `edges`, a `SimpleVector` or `Vector{Any}` in the format of `CodeInstance.edges`, hold
 what the IR depends on in the world that the compiler cannot see in it: the
-`CodeInstance`s it was derived from, and every method lookup that decided what it was
-derived from, as `(signature, Core.methodtable)`. `ir.valid_worlds` is the range in which
-those lookups hold (see `findsup`) and must contain `world`. The IR is consumed.
+`CodeInstance`s it was derived from and, as inference writes them, everything else that
+decided what it was derived from:
+- A lookup of a signature `sig` that found one method in the native method table is
+  covered by the `CodeInstance` of that method's code. If `sig` is not concrete,
+  `sig, ci` states exactly what was looked up; `ci` alone is correct and has the IR
+  derived again more often.
+- A lookup that found no method is `sig, Core.methodtable, 0, sig`.
+- A lookup through an overlay method table needs `sig, Core.methodtable` as well, which
+  a method added to the overlay table invalidates.
+- A constant or an import that was resolved is its `Core.Binding`. No edge covers the
+  value of a global that is not constant, which therefore must not decide anything.
+
+`ir.valid_worlds` is the range in which those lookups hold (see `findsup`) and must
+contain `world`. The IR is consumed.
 
 The compiler then does what it does for inferred code:
 - It types every statement flagged `IR_FLAG_REFINED`, with `interp`, as for IR that is
