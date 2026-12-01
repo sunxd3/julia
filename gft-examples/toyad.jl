@@ -5,10 +5,10 @@
 # `Pullback` are generated methods whose bodies `ADInterp` derives from the optimized typed
 # IR of the primal: the forward pass and the reverse pass. As in Mooncake.jl, each is typed
 # `IRCode` that the tool builds statement by statement from the primal's `IRCode`; no source
-# is generated and nothing is lowered or inferred from source. The generator names the
-# signature each is derived from; the compiler looks it up, infers it and records the
-# dependency, and the tool only maps IR to IR in `transform_ir`. The compiler then types what is left
-# untyped, optimizes it and publishes it as a CodeInstance owned by `ADInterp` on the
+# is generated and nothing is lowered or inferred from source. `ADInterp` adds a method to
+# `Compiler.generate_transformed_body` that returns that IR with the edges for what it read
+# in the current world to derive it: the code of the primal. The compiler then types what is
+# left untyped, optimizes it and publishes it as a CodeInstance owned by `ADInterp` on the
 # generated method's own MethodInstance, as it publishes inferred code.
 #
 # Subset: straight-line code over `Float64`s. Anything else is an error at derivation time.
@@ -46,18 +46,16 @@ struct Pullback{Sig,W,D<:Tuple}
     Pullback{Sig,W}(data::D) where {Sig,W,D} = new{Sig,W,D}(data)
 end
 function interp end
-# The first argument of the generator names what each is derived from: `rrule!!(f, x...)`
-# from the code of `f(x...)` in the current world, which the compiler looks up, infers
-# with `interp` and hands to `transform_ir`, recording the dependency itself; the call of
-# a pullback from nothing in the current world.
-primal_sig(@nospecialize(sig::Type)) = Tuple{sig.parameters[2:end]...}
+# Both are generated methods of `ADInterp`, whose method of `generate_transformed_body`
+# below derives their code: `rrule!!(f, x...)` from the code of `f(x...)` in the current
+# world, the call of a pullback from nothing in the current world.
 @eval function rrule!!(f, x::Float64...)
     $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(primal_sig, (world::UInt) -> interp(world))))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> interp(world))))
 end
 @eval function (pb::Pullback)(ȳ::Float64)
     $(Expr(:meta, :generated_only))
-    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform(Returns(nothing), (world::UInt) -> interp(world))))
+    $(Expr(:meta, :generated, Core.GeneratedFunctionTransform((world::UInt) -> interp(world))))
 end
 rrule!!(::typeof(sin), x::Float64) = (sin(x), ȳ -> (NoTangent(), ȳ * cos(x)))
 rrule!!(::typeof(cos), x::Float64) = (cos(x), ȳ -> (NoTangent(), -ȳ * sin(x)))
@@ -84,6 +82,21 @@ CC.get_inference_cache(interp::ADInterp) = interp.inf_cache
 CC.cache_owner(::ADInterp) = ADInterp
 const CODEGEN = IdDict{CodeInstance,CodeInfo}()
 CC.codegen_cache(::ADInterp) = CODEGEN
+
+# ---- the primal in the current world, for the forward pass ----
+# The optimized IR `ad` infers for the call `sig`, the edges for what was read to get it,
+# and the worlds in which it holds. As for a call that inference resolves by dispatch to its
+# only match, the edge on the code stands for the lookup that found its method as well.
+# (With an overlay method table the lookup would be an edge of its own:
+# `sig, Core.methodtable`.)
+function primal_ir_and_edges(ad::ADInterp, @nospecialize(sig::Type))
+    match, valid_worlds = CC.findsup(sig, CC.method_table(ad))
+    match === nothing && error("ToyAD: no unique method matches $sig")
+    mi = CC.specialize_method(match)
+    dep = CC.typeinf_ext(ad, mi, CC.SOURCE_MODE_NOT_REQUIRED)::CodeInstance
+    ir = CC.typeinf_ircode(ad, mi, nothing)[1]::IRCode
+    return ir, Core.svec(dep), CC.intersect(valid_worlds, CC.WorldRange(dep.min_world, dep.max_world))
+end
 
 # ---- the primal as it was in world `W`, for the reverse pass ----
 # A lookup in a past world never changes, so this depends on nothing.
@@ -210,24 +223,28 @@ function reverse_pass(ir::IRCode, @nospecialize(sig::Type), argtypes::Vector{Any
 end
 
 const DERIVATIONS = Ref(0)
-# The derived code is the code of the generated method's own specialization. This maps the
-# primal's IR, which the compiler looked up and inferred, to it. It handles no edges: the
-# compiler knows what it handed over. The compiler types and optimizes the IR, with `ADInterp`, so that a call of `rrule!!` for a
-# callee of the primal is resolved to the code `ADInterp` has for it, the callee's derived
-# forward pass; records the edges of the calls it resolved; publishes the result; and
-# builds the body that invokes it. It does not call this while code it published for the
-# specialization is valid.
-function CC.transform_ir(interp::ADInterp, mi::Core.MethodInstance, primal::Union{IRCode,Nothing})
-    T = mi.specTypes.parameters # (typeof(rrule!!), F, Float64...) or (Pullback{Sig,W,D}, Float64)
+# The derived code is the code of the generated method's own specialization: this returns
+# its IR, with the edges for what was read in the current world to derive it. Those are the
+# only edges the tool lists. The compiler types and optimizes the IR, with `ADInterp`, so
+# that a call of `rrule!!` for a callee of the primal is resolved to the code `ADInterp` has
+# for it, the callee's derived forward pass; records the edges of the calls it resolved;
+# publishes the result; and builds the body that invokes it. It does not call this while
+# code it published for the specialization is valid.
+function CC.generate_transformed_body(ad::ADInterp, world::UInt, method::Method, @nospecialize(genargs::Tuple))
     DERIVATIONS[] += 1
-    if primal === nothing
+    if genargs[1] <: Pullback # the types of `(pb::Pullback{Sig,W,D}, ȳ::Float64)`
         # the reverse pass is derived from the primal as of its forward pass's world `W`
-        sig, W = T[1].parameters
-        return reverse_pass(primal_ir(W, sig), sig, Any[T...])
+        sig, W = genargs[1].parameters
+        ir = reverse_pass(primal_ir(W, sig), sig, Any[genargs...])
+        return IRCode(ir, CC.WorldRange(world, typemax(UInt))), Core.svec()
     end
-    # the arguments as the method receives them: its trailing arguments packed in a tuple
-    return forward_pass(primal, primal_sig(mi.specTypes), CC.get_inference_world(interp),
-        Any[T[1], T[2], Tuple{T[3:end]...}])
+    # the types of `(rrule!!, f, x...)`: a generator gets those of trailing arguments in a
+    # tuple, and the method receives the arguments themselves packed in one
+    self, F, X = genargs
+    sig = Tuple{F,X...}
+    primal, edges, valid_worlds = primal_ir_and_edges(ad, sig)
+    ir = forward_pass(primal, sig, world, Any[self, F, Tuple{X...}])
+    return IRCode(ir, valid_worlds), edges
 end
 
 end # module
