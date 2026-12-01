@@ -1,9 +1,11 @@
 # Design note: `Core.GeneratedFunctionTransform` on `xs/gft`
 
 This note records what the branch implements and why, for the people working on it. It
-describes `xs/gft` at commit 19 (`aa2cb52ad5`), which removes the `transform` and
-`Compiler.transform_ir` that commit 13 added, and was checked against the code and a build of
-it on 2026-11-30; [What was checked](#what-was-checked) lists the evidence and what has none.
+describes `xs/gft` at commit 24 (`f2e9f8db7f`): the 20 commits of the prototype, upstream's
+fix of `concrete_eval_invoke`, and the tests and docstring corrections of 2026-12-01.
+Commit 19 (`aa2cb52ad5`) removed the `transform` and `Compiler.transform_ir` that commit 13
+added. The note was checked against the code and builds of it on 2026-11-30 and 2026-12-01;
+[What was checked](#what-was-checked) lists the evidence and what has none.
 The proposal for maintainers is a separate, shorter text:
 [RFC: Core.GeneratedFunctionTransform](https://ampcode.com/artifacts/rfc-core-generatedfunctiontransform-01befbab-7c0c-402e-9cc2-aca08d49e5ad).
 This file is not for upstream.
@@ -13,7 +15,7 @@ This file is not for upstream.
 | Part | State |
 | :--- | :--- |
 | Standalone generated-function fixes (PR 1) | Implemented, tested in the suite |
-| Foreign `CodeInstance` isolation (PR 2) | Implemented and tested, except the guard in `irinterp`'s `concrete_eval_invoke`, which is not on the branch |
+| Foreign `CodeInstance` isolation (PR 2) | Implemented, tested in the suite. Semi-concrete evaluation of a foreign `:invoke` is fixed by upstream JuliaLang/julia#65350, which the branch carries until it merges |
 | The default method: `GeneratedFunctionTransform(gen)` compiles the call `f(args...)` (PR 3) | Implemented, tested in the suite |
 | A tool's own `generate_transformed_body` method returning `(ir, edges)` or a body (PR 4) | Implemented, tested in the suite, documented in the docstring, `NEWS.md` and the devdocs. `gft-examples/toyad.jl` is written this way (40 checks) |
 | `GeneratedFunctionTransform(transform, gen)` + `Compiler.transform_ir` (commit 13) | Removed in commit 19. Left for a later PR |
@@ -268,24 +270,42 @@ an `:invoke` of exactly that `CodeInstance`. The branch closes the other places 
   shortcut in `emit_invoke` applies to a foreign `CodeInstance` only if it is the one being
   emitted.
 
-**Open hole: semi-concrete evaluation.** `concrete_eval_invoke`
-(`Compiler/src/ssair/irinterp.jl`) evaluates an `:invoke` with constant arguments and
-foldable effects as `Core._call_in_world_total(world, f, args...)`, a generic call that
-ignores which `CodeInstance` the statement names. Clearing `:consistent` keeps ordinary
-callers from getting there. A caller that asserts the effect does get there:
+- **Semi-concrete evaluation.** `concrete_eval_invoke` (`Compiler/src/ssair/irinterp.jl`)
+  evaluated an `:invoke` with constant arguments and foldable effects as
+  `Core._call_in_world_total(world, f, args...)`, a generic call that ignores which
+  `CodeInstance` the statement names. That is JuliaLang/julia#65302, which shows it with a
+  plain `invoke(f, types, args...)` and no foreign owner on every supported release.
+  JuliaLang/julia#65350, open upstream, folds through `invoke(f, ci, args...)` instead. The
+  branch carries that change as it stood on 2026-12-01 (head `180f7439bf`) as commit 21
+  (`7b3aa14a63`) until it merges, and adds nothing of its own to the function.
+
+Clearing `:consistent` in `abstract_invoke` keeps ordinary callers away from semi-concrete
+evaluation. A caller that asserts the effect gets there:
 
 ```julia
 Base.@assume_effects :foldable wrap(x::Int, y::Int) = invoke(target, ci, x) + y
 caller(y::Int) = wrap(2, y)
 wrap(2, 0)   # 10, the foreign code
-caller(0)    # 30, folded through native dispatch to `add_int(30, y)`
+caller(0)    # 10. Before the fix: 30, folded through native dispatch to `add_int(30, y)`
 ```
 
-The same happens with `:consistent` alone, with `:total`, and through a
-`GeneratedFunctionTransform` method. If the native method throws, the caller is inferred
-`Union{}`. This is the foreign-owner variant of JuliaLang/julia#65302, which shows the bug
-with a plain `invoke(f, types, args...)` on every supported release. PR 2 must either add the
-guard or stop claiming it.
+Before the fix the same happened with `:consistent` alone, with `:total`, through a
+`GeneratedFunctionTransform` method, and one level down, when the foreign code whose IR is
+interpreted invokes other foreign code: a caller was then typed `Int64` for a call that
+returns `nothing`. If the native method throws, the caller was inferred `Union{}` and crashed
+when run.
+
+A guard of the branch's own was tried first and dropped: it returned "unknown" for every
+`CodeInstance` of another owner. That also stopped the interpretation of the callee's IR,
+which was right, and the fold of native code that another interpreter's code invokes, and it
+left #65302 itself as it was.
+
+One case depends on the form in which #65350 merges. Its reviewer suggests calling `ci`
+whatever its owner. A foreign `CodeInstance` whose owner gave it no code then throws during
+the fold, which is taken to mean that the call always throws: the caller is inferred
+`Union{}`, though `abstract_invoke` models that throw as depending on the owner. The head
+carried here does not fold such a `CodeInstance`. If the suggestion is merged as written, PR 2
+has to make a throw of a foreign `CodeInstance` mean "unknown".
 
 **What callers see.** `ci.rettype`, `Union{ci.exctype, ErrorException}`, and `ci`'s effects
 without `nothrow` and `:consistent`. They do not see `Const` or `PartialStruct`:
@@ -348,13 +368,12 @@ falls back to lazy calls, as for cycles, so that no tool can overflow the stack.
   thread waits for the body, unless the two wait for each other, in which case the engine lets
   one proceed and both may generate it. The call that would close a cycle is compiled as an
   `:invoke` of its specialization with its result inferred as `Any`.
-- **Reservations belong to threads, not tasks.** If `gen` or an interpreter method switches
-  tasks while the reservation is held, another task on that thread that needs the same body
-  gets the cycle error. A tool must not let two of its tasks transform on one thread at once.
-  The suite tests a task switch inside `gen`, which runs before the `GeneratingBody`
-  reservation is taken and is harmless. The docstring names `gen` among the functions that
-  must not switch tasks; a switch inside an interpreter method, which the reservation does
-  cover, has not been run.
+- **Reservations belong to threads, not tasks.** If an interpreter method switches tasks
+  while the reservation is held, another task on that thread that needs the same body gets
+  the cycle error; a probe confirms it, and that the call succeeds afterwards. A tool must
+  not let two of its tasks transform on one thread at once. `gen` runs before the
+  `GeneratingBody` reservation is taken, so a task switch inside it is harmless, which the
+  suite tests.
 
 ## What a tool must uphold
 
@@ -438,17 +457,23 @@ hand-publishing "repeats the tail of inference outside the compiler". Commit 13 
 
 1. **Standalone generated-function fixes.** Commits 1 (`fd107b5874`, backedge decoder,
    JuliaLang/julia#65305), 2 (`549ce4b464`, GC slot), 9 (`bedf3b8d5a`, provisional staged
-   results, JuliaLang/julia#65315) and 10 (`23c17f9bca`, uninferred `finish!`,
-   JuliaLang/julia#65316). Commit 9's test in `Compiler/test/AbstractInterpreter.jl` uses
-   `GeneratedFunctionTransform` and belongs to PR 3.
+   results, JuliaLang/julia#65315), 10 (`23c17f9bca`, uninferred `finish!`,
+   JuliaLang/julia#65316) and 5 (`fd1d44c12f`, the re-entry guard in the engine,
+   JuliaLang/julia#65312), whose test in `test/staged.jl` needs no
+   `GeneratedFunctionTransform`. Commit 9's test in `Compiler/test/AbstractInterpreter.jl`
+   uses `GeneratedFunctionTransform` and belongs to PR 3.
 2. **Foreign `CodeInstance` isolation.** Commits 3 (`1f96bdf034`), 4 (`6a81ce20e1`), 6
    (`eafe1c553f`, JuliaLang/julia#65313, related JuliaLang/julia#62964) and 7 (`85b9b2b079`).
-   The `concrete_eval_invoke` guard is missing (JuliaLang/julia#65302).
+   Semi-concrete evaluation of a foreign `:invoke` needs no change here once
+   JuliaLang/julia#65350, which fixes JuliaLang/julia#65302, has merged. The checks for it,
+   commit 22 (`7fb3c7fdc6`), belong here and depend on that fix.
 3. **The default method.** Commit 8 (`64e79e7f5e`), the default method's half of commit 16
-   (`28b3e13f47`), and commit 5 (`fd1d44c12f`, engine guard). Commit 5 fixes
-   JuliaLang/julia#65312 and needs no `GeneratedFunctionTransform`, so it could move to PR 1.
+   (`28b3e13f47`), and what commit 23 (`0d61cf2b6c`) corrects in the docstring of
+   `Core.GeneratedFunctionTransform`.
 4. **Derived IR.** Commits 11 and 12 (`a14de825d5`, `6e289fdc51`), commit 17 (`9dcd5f76f3`),
-   and a depth bound for nested generation.
+   what commit 23 corrects in the docstring of `generate_transformed_body`, commit 24
+   (`f2e9f8db7f`, the `(ir, edges)` case of the package-image test), and a depth bound for
+   nested generation.
 
 Dropped at the split: commit 13 (`2356f0e97b`, `transform` and `transform_ir`) together with
 commit 19 (`aa2cb52ad5`), which removes it, and the half of commit 16 that edits
@@ -457,59 +482,108 @@ commits 16 and 17 conflict in `Compiler/src/generated_function_transform.jl`. Ke
 the tip from before the split, so that commit 13 stays reachable for the later PR.
 
 Not for upstream: commits 14 (`dc79430b60`) and 18 (`46c692703e`), which add and port
-`gft-examples/`, and commit 15 (`fc761f0178`) and the commit after 19, which add and rewrite
-this file.
+`gft-examples/`; commits 15 (`fc761f0178`) and 20 (`ab8c8e76aa`) and the commit after 24,
+which add, rewrite and update this file; and commit 21 (`7b3aa14a63`), which is upstream's
+JuliaLang/julia#65350 and drops out of a rebase once that has merged.
 
 The issue numbers above are a mapping by issue title. Only commits 9 and 10 carry a `Fixes`
 line, and those still point at the fork's `sunxd3/julia#12` and `#13`.
+
+The branch is based on master `6a174c0826` (2026-11-28). Replayed onto master `33f37624dd`
+(2026-11-30) in a scratch worktree, it needs two fix-ups, both caused by
+JuliaLang/julia#65269:
+
+- **A conflict in commit 6** (`eafe1c553f`). The commit replaces an owner check in
+  `jl_insert_into_serialization_queue` with `jl_is_native_ci_owner`, and upstream moved that
+  check to `should_store_source` (`src/staticdata.c`). The resolution is upstream's side with
+  the helper applied at the new place.
+- **No conflict, but a `MethodError` at run time.** `maybe_compress_codeinfo` now takes the
+  effects as a fourth argument. `publish_transformed_ir!` (commit 12) and the test helper
+  `publish_generated_code!` in `Compiler/test/newinterp.jl` (commit 11) call it with three,
+  so publishing a tool's code throws. Without the fix the suite has 11 failures and 10
+  errors, and `Compiler/test/AbstractInterpreter.jl` stops at line 1347. The fix passes
+  `effects` and `EFFECTS_UNKNOWN`; the argument is only read for the native owner.
+
+With both, the 20 commits pass the suite on the new base, as they stood with a guard of the
+branch's own in place of commit 21 (see [What was checked](#what-was-checked)). Master has
+moved again since, to `d21b4df2e7` on 2026-12-01: 4 more commits, which touch
+`Compiler/src/typeinfer.jl`, `src/codegen.cpp` and `test/precompile.jl`, all of which the
+branch changes. The trial has to be repeated at the split.
 
 ## Open questions
 
 Decided on 2026-11-30: which IR extension point ships. It is `generate_transformed_body`
 alone; see [Status](#status).
 
-Blocking the docs and the RFC:
+Resolved on 2026-12-01: semi-concrete evaluation of a foreign `:invoke` is fixed by upstream
+JuliaLang/julia#65350, which the branch carries; see [Keeping foreign code apart](#keeping-foreign-code-apart-and-what-callers-see).
 
-1. **Guard `concrete_eval_invoke` in PR 2, or drop the claim?**
+Decided on 2026-12-01: the re-entry guard (commit 5, JuliaLang/julia#65312) goes to PR 1.
 
 For PR 4:
 
-2. **Is the generated method's own `MethodInstance` the right home?** It keeps the invariant
+1. **Is the generated method's own `MethodInstance` the right home?** It keeps the invariant
    that all code for `(mi, owner)` is one function. `jl_is_ci_equiv` and
    `jl_get_ci_equiv_range` still treat two foreign `CodeInstance`s with the same
    `(def, owner, rettype)` as substitutable; should that be restricted to native owners, as in
    `emit_invoke`?
-3. **How is nested generation bounded, and is laziness opt-in?**
+2. **How is nested generation bounded, and is laziness opt-in?**
 
 Deferred:
 
-4. A layer in which the compiler makes the lookup and writes the edges for the tool; see
+3. A layer in which the compiler makes the lookup and writes the edges for the tool; see
    [Removed: `transform` and `Compiler.transform_ir`](#removed-transform-and-compilertransform_ir).
-5. Keeping a `Pullback` matched to its forward pass across package images, without world
+4. Keeping a `Pullback` matched to its forward pass across package images, without world
    numbers.
-6. Resolving a cycle of generated methods together, so that the closing call is typed.
-7. Computing `:terminates`, `:notaskstate` and `:inaccessiblememonly` from derived IR.
+5. Resolving a cycle of generated methods together, so that the closing call is typed.
+6. Computing `:terminates`, `:notaskstate` and `:inaccessiblememonly` from derived IR.
 
 ## What was checked
 
-On a build of the tree of commit 19 (`aa2cb52ad5`), made before it was committed (`make -j16`,
-Linux x86-64), 2026-11-30:
+On a build of the tree of commit 24 (`f2e9f8db7f`), made before commits 21 to 24 were
+committed (`make -j16`, Linux x86-64), 2026-12-01:
 
 | Check | Result |
 | :--- | :--- |
-| `./julia test/runtests.jl Compiler/AbstractInterpreter Compiler/invalidation staged precompile` | 1458 pass, 6 broken, 0 failed, the same as before the removal |
-| `./julia gft-examples/toyad.jl`, ported to a `generate_transformed_body` method | 40 pass |
+| `./julia test/runtests.jl Compiler/AbstractInterpreter Compiler/invalidation Compiler/inference staged precompile` | 3859 pass, 17 broken, 0 failed. `Compiler/inference` holds the test of #65350. The branch adds no `@test_broken` |
+| `./julia gft-examples/toyad.jl` | 40 pass |
+| `concrete_eval_invoke` with a foreign `CodeInstance`, under `:foldable`, `:consistent` alone and `:total`, and through a `GeneratedFunctionTransform` method | The foreign code's result in every case, folded into the caller as `add_int(10, y)`. Before the fix, 4 of them gave the native method's result |
+| The same where the native method throws | The caller is inferred `Int64` and returns 10. Before the fix it was inferred `Union{}`, and running it ended the process with an illegal instruction |
+| Foreign code that invokes foreign code, with one argument unknown | The caller is inferred `Nothing` and returns `nothing` |
+| A foreign `CodeInstance` whose owner gave it no code | The caller is inferred `Int64`; the invoke is kept and throws "Failed to invoke or compile external codeinst" |
+| The two reproducers of JuliaLang/julia#65302 | Both return 3; the second is inferred `Int64` |
+| `(ir, edges)` from a tool method through a package image | In the suite: the image carries the code, a new caller does not derive it again, a redefinition does |
+| `git diff --check` against the base | Clean |
+
+Compared in a session that redefines `concrete_eval_invoke` and reads what callers are
+inferred to, over nine cases (reflection only, nothing rebuilt): no fix, the guard that was
+dropped, two narrower guards, #65350 as carried, and #65350 with its reviewer's suggestion.
+#65350 as carried is right in all nine. No fix is wrong in five. The dropped guard is right
+in the foreign cases, leaves #65302 wrong, and loses a result master gets right in two. The
+reviewer's suggestion is right in eight and infers `Union{}` for the `CodeInstance` without
+code. Without `@assume_effects` on the caller, all variants give the same code.
+
+On the build before that one, with the dropped guard in place of #65350, and not rerun:
+
+| Check | Result |
+| :--- | :--- |
+| Clang static analysis (`make -C src analyze-<file>`) of the nine C and C++ files the branch changes | No reports. The GC-rooting check does not run on `codegen.cpp`, which `src/Makefile` skips. No C or C++ file has changed since |
+| The tree replayed onto master `33f37624dd` with the two fix-ups of the [PR plan](#pr-plan), built from scratch | Suite without `Compiler/inference`: 1479 pass, 6 broken, 0 failed. ToyAD: 40 pass |
+
+On the earlier build of the tree of commit 19 (`aa2cb52ad5`), 2026-11-30, and not rerun:
+
+| Check | Result |
+| :--- | :--- |
 | ToyAD with the edge for the primal's code left out | No error; 6 of 40 checks fail with gradients of the old definitions |
-| `concrete_eval_invoke` with a foreign `CodeInstance` | Wrong result under `@assume_effects`, as above |
 | One tool-owned `CodeInstance` per specialization (ToyAD, outer and nested rule) | Holds |
-| `(ir, edges)` from a tool method through a package image | 16 pass |
 | The RFC's example with a tool method | `(8.0, 8.0)`, then `(8.0, 9.0)`; the method ran once before the redefinition and once after |
 | A 450-level chain with eager generation (ToyAD) | Right gradient |
 | The docstring's `overdub(sin, 1.0)` example | `42.0` |
 | `eval` inside `gen` | Succeeds and defines a global. An ordinary generator gets "eval cannot be used in a generated function" |
+| A task switch inside an interpreter method, with another task on the thread requesting the same body | That task gets "is requested while this thread is generating it"; other specializations work, and the call succeeds afterwards. A switch inside `gen` is harmless |
 
-Measured on the earlier build of `9dcd5f76f3`, with ToyAD written against `transform_ir`, and
-not rerun: the crashes at 500 to 800 levels.
+Measured on the build of `9dcd5f76f3`, with ToyAD written against `transform_ir`, and not
+rerun: the crashes at 500 to 800 levels.
 
 The probe scripts are kept with the thread that made this pass, not in the tree.
 
@@ -518,5 +592,4 @@ the engine reservation, the guards against `include`, method definition and new 
 the heuristics note.
 
 Not rechecked: the lazy path (3000 levels, 7 ns), that a self-recursive closing call becomes
-a direct self-call, the per-task error under a task switch inside an interpreter method, and
-a tool method with an overlay table.
+a direct self-call, and a tool method with an overlay table.
