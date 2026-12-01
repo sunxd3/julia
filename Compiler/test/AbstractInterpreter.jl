@@ -857,6 +857,23 @@ let src = code_typed1(owner_swap_const, (Int,))
     end == 1
 end
 @test owner_swap_const(0) == 10
+# A caller that asserts the effects itself reaches semi-concrete evaluation, which must not
+# evaluate the `:invoke` of a foreign `CodeInstance` as a generic call either: that runs the
+# native method, or concludes that the call throws if the native method does
+Base.@assume_effects :foldable owner_swap_foldable(x::Int, y::Int) = invoke(owner_swap_target, owner_swap_ci, x) + y
+owner_swap_foldable_const(y::Int) = owner_swap_foldable(2, y)
+@test owner_swap_foldable(2, 0) == 10
+@test owner_swap_foldable_const(0) == 10
+owner_swap_throw_leaf(x::Int) = throw(ArgumentError("the native method"))
+@overlay OWNER_SWAP_MT owner_swap_throw_leaf(x::Int) = x - 1
+owner_swap_throw_target(x::Int) = owner_swap_throw_leaf(x) * 10
+const owner_swap_throw_ci = let interp = OwnerSwapInterp()
+    mi = Base.method_instance(owner_swap_throw_target, (Int,))
+    Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_ABI)
+end
+Base.@assume_effects :foldable owner_swap_throw_foldable(x::Int, y::Int) = invoke(owner_swap_throw_target, owner_swap_throw_ci, x) + y
+owner_swap_throw_const(y::Int) = owner_swap_throw_foldable(2, y)
+@test Base.infer_return_type(owner_swap_throw_const, (Int,)) === Int
 
 # inference's reservations of two cache owners that are not egal are separate, whatever
 # their hashes: two modules of one name have the same `objectid`
